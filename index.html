@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Lucent — Money, made clear</title>
+    <meta name="description" content="A Liquid Glass personal expense, budget, and subscription tracker with local-first INR accounting, carry-over budgeting, renewal forecasting, and optional Gemini AI insights." />
+    <meta property="og:title" content="Lucent — Money, made clear" />
+    <meta property="og:description" content="A Liquid Glass personal expense, budget, and subscription tracker with local-first INR accounting, carry-over budgeting, renewal forecasting, and optional Gemini AI insights." />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/icons/icon-512.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#050608" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Lucent" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/icons/favicon-16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap" rel="stylesheet" />
+    <style>
+      /* Instant obsidian startup veil before JS mounts */
+      #lucent-splash {
+        min-height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background:
+          radial-gradient(50% 40% at 30% 25%, rgba(52, 211, 153, 0.08), transparent 70%),
+          radial-gradient(50% 45% at 72% 70%, rgba(56, 189, 248, 0.07), transparent 72%),
+          #050608;
+        color: #F1F3F5;
+        font-family: 'Sora', -apple-system, BlinkMacSystemFont, sans-serif;
+      }
+      #lucent-splash img {
+        width: 72px;
+        height: 72px;
+        border-radius: 20px;
+        box-shadow: 0 20px 50px -16px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.16);
+      }
+      #lucent-splash p {
+        margin: 0;
+        font-size: 13px;
+        color: #A1A9B4;
+        letter-spacing: 0.02em;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div id="lucent-splash">
+        <img src="/icons/lucent-mark.png" alt="Lucent" width="72" height="72" />
+        <p>Money, made clear.</p>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "name": "Lucent — Money, made clear",
+  "description": "A Liquid Mirror Glass personal expense, budget, and subscription tracker with local-first INR accounting, carry-over budgeting, renewal forecasting, and optional Gemini AI insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
