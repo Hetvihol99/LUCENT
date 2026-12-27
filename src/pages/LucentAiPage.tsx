@@ -155,7 +155,7 @@ export function LucentAiPage() {
 
     try {
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 22_000);
+      const timer = window.setTimeout(() => controller.abort(), 30_000);
       const res = await fetch('/api/lucent-ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -227,7 +227,7 @@ export function LucentAiPage() {
     setReportLoading(true);
     try {
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 22_000);
+      const timeout = window.setTimeout(() => controller.abort(), 30_000);
       const res = await fetch('/api/lucent-ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

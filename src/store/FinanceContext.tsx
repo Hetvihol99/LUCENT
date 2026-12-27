@@ -638,6 +638,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     const demo = generateDemoDataset(refToday);
     crossedAlertsRef.current.clear();
     setUndoStack([]);
+    setAiResult(null);
+    setAiMessages([]);
     setData((prev) => {
       const next: PersistedDataV1 = {
         version: CURRENT_VERSION,

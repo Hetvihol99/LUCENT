@@ -45,15 +45,20 @@ function getCandidateModels(): string[] {
   return unique;
 }
 
+const PLACEHOLDER_API_KEYS = new Set(['MY_GEMINI_API_KEY', 'your-gemini-api-key']);
+const REQUEST_TIMEOUT_MS = 26_000;
+const PER_MODEL_TIMEOUT_MS = 14_000;
+const LIST_MODELS_TIMEOUT_MS = 4_000;
+
 // --- Shared Gemini client (server-side only; never exposed to browser) ---
 function createGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  if (!apiKey || PLACEHOLDER_API_KEYS.has(apiKey)) {
     return null;
   }
   return new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { timeout: PER_MODEL_TIMEOUT_MS },
   });
 }
 
@@ -73,11 +78,15 @@ function normalizeModelId(name: string | undefined): string {
   return name.replace(/^models\//, '').trim();
 }
 
-function classifyGeminiError(err: unknown): {
+function classifyGeminiError(
+  err: unknown,
+  timeoutSeconds = Math.round(REQUEST_TIMEOUT_MS / 1000)
+): {
   status: number;
   code: string;
   message: string;
   isModelUnavailable: boolean;
+  isRetryableOnFallback: boolean;
 } {
   const rawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
   const lower = rawMsg.toLowerCase();
@@ -92,8 +101,9 @@ function classifyGeminiError(err: unknown): {
     return {
       status: 504,
       code: 'TIMEOUT',
-      message: 'AI request timed out after 20 seconds.',
+      message: `AI request timed out after ${timeoutSeconds} seconds.`,
       isModelUnavailable: false,
+      isRetryableOnFallback: true,
     };
   }
 
@@ -108,6 +118,7 @@ function classifyGeminiError(err: unknown): {
       code: 'AUTH_ERROR',
       message: 'Gemini API key authentication failed. Check GEMINI_API_KEY in server secrets.',
       isModelUnavailable: false,
+      isRetryableOnFallback: false,
     };
   }
 
@@ -122,6 +133,7 @@ function classifyGeminiError(err: unknown): {
       code: 'PERMISSION_DENIED',
       message: 'Access denied or billing required for this Gemini API key.',
       isModelUnavailable: false,
+      isRetryableOnFallback: false,
     };
   }
 
@@ -136,6 +148,7 @@ function classifyGeminiError(err: unknown): {
       code: 'QUOTA_EXCEEDED',
       message: 'Gemini API quota has been exceeded. Please retry later.',
       isModelUnavailable: false,
+      isRetryableOnFallback: false,
     };
   }
 
@@ -153,6 +166,7 @@ function classifyGeminiError(err: unknown): {
       code: 'MODEL_UNAVAILABLE',
       message: 'Selected Gemini model is unavailable for this API key.',
       isModelUnavailable: true,
+      isRetryableOnFallback: true,
     };
   }
 
@@ -161,6 +175,7 @@ function classifyGeminiError(err: unknown): {
     code: 'UPSTREAM_ERROR',
     message: 'AI analysis is currently unavailable.',
     isModelUnavailable: false,
+    isRetryableOnFallback: statusProp === 500 || statusProp === 502 || statusProp === 503 || statusProp === 504,
   };
 }
 
@@ -185,22 +200,37 @@ async function verifyAvailableCandidates(
     };
   }
 
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const timer = new Promise<never>((_, reject) => {
+    timerId = setTimeout(() => reject(new Error('TIMEOUT')), LIST_MODELS_TIMEOUT_MS);
+    if (typeof timerId.unref === 'function') timerId.unref();
+  });
+
   try {
     const available: string[] = [];
-    const pager = await ai.models.list({ config: { pageSize: 100 } });
-    for await (const m of pager) {
-      const id = normalizeModelId(m.name);
-      if (id) available.push(id);
-    }
+    const listWork = (async () => {
+      const pager = await ai.models.list({ config: { pageSize: 100 } });
+      for await (const m of pager) {
+        const id = normalizeModelId(m.name);
+        if (id) available.push(id);
+      }
+      return available;
+    })();
+    const resolved = await Promise.race([listWork, timer]);
     modelCache = {
       checkedAt: now,
-      availableModels: available,
+      availableModels: resolved,
     };
-    const filtered = candidates.filter((c) => available.includes(c));
+    const filtered = candidates.filter((c) => resolved.includes(c));
     return { verified: filtered, listSucceeded: true };
   } catch (err) {
-    const classified = classifyGeminiError(err);
-    // Do NOT hide authentication, billing, quota, or timeout failures
+    const classified = classifyGeminiError(err, Math.round(LIST_MODELS_TIMEOUT_MS / 1000));
+    console.error('[lucent-ai] models.list failed:', {
+      status: classified.status,
+      code: classified.code,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    // Do NOT hide authentication, billing, or quota failures
     if (
       classified.code === 'AUTH_ERROR' ||
       classified.code === 'PERMISSION_DENIED' ||
@@ -216,8 +246,10 @@ async function verifyAvailableCandidates(
         },
       };
     }
-    // If listing endpoint itself is restricted/unavailable on this key, let direct invocation verify per-model
+    // If listing endpoint itself is slow/restricted on this key, let direct invocation verify per-model
     return { verified: candidates, listSucceeded: false };
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
   }
 }
 
@@ -524,43 +556,42 @@ async function runInteractionWithModelFallback(params: {
   const { ai, candidates, systemInstruction, input, schema, timeoutMs } = params;
   const configuredPrimary = candidates[0] ?? DEFAULT_PRIMARY_MODEL;
 
-  const availability = await verifyAvailableCandidates(ai, candidates);
-  if (availability.fatalError) {
-    return {
-      ok: false,
-      status: availability.fatalError.status,
-      code: availability.fatalError.code,
-      message: availability.fatalError.message,
-    };
-  }
-
-  const orderedToTry = availability.verified;
+  // Call candidate models directly without an extra blocking models.list() round trip
+  // (critical on Vercel serverless cold starts). Auth/billing/quota errors return immediately;
+  // model-unavailable, timeout, or transient 5xx overload falls through to the faster fallback model.
+  const orderedToTry = candidates;
   if (orderedToTry.length === 0) {
     return {
       ok: false,
       status: 404,
       code: 'MODEL_UNAVAILABLE',
-      message: `None of the configured models (${candidates.join(', ')}) are available for this Gemini API key. Set GEMINI_MODEL to a supported model.`,
+      message: 'No Gemini models are configured. Set GEMINI_MODEL to a supported model.',
     };
   }
 
   const deadline = Date.now() + timeoutMs;
+  const totalSeconds = Math.round(timeoutMs / 1000);
   let lastError: { status: number; code: string; message: string } | null = null;
 
   for (let i = 0; i < orderedToTry.length; i++) {
     const modelId = orderedToTry[i];
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 500) {
+    const remainingTotalMs = deadline - Date.now();
+    if (remainingTotalMs <= 500) {
       return {
         ok: false,
         status: 504,
         code: 'TIMEOUT',
-        message: 'AI request timed out after 20 seconds.',
+        message: `AI request timed out after ${totalSeconds} seconds.`,
       };
     }
 
+    const attemptTimeoutMs =
+      i < orderedToTry.length - 1
+        ? Math.min(PER_MODEL_TIMEOUT_MS, remainingTotalMs)
+        : remainingTotalMs;
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), remainingMs);
+    const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
 
     try {
       const interactionPromise = ai.interactions.create({
@@ -568,6 +599,9 @@ async function runInteractionWithModelFallback(params: {
         system_instruction: systemInstruction,
         input,
         store: false,
+        generation_config: {
+          thinking_level: 'low',
+        },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -602,21 +636,28 @@ async function runInteractionWithModelFallback(params: {
           : undefined,
       };
     } catch (err) {
-      const classified = classifyGeminiError(err);
+      const classified = classifyGeminiError(err, totalSeconds);
+      console.error('[lucent-ai] interaction failed:', {
+        modelId,
+        status: classified.status,
+        code: classified.code,
+        error: err instanceof Error ? err.message : String(err),
+      });
       lastError = {
         status: classified.status,
         code: classified.code,
         message: classified.message,
       };
 
-      // ONLY retry next model on genuine model-unavailable / unsupported-model errors.
-      // Never mask quota, auth, billing, permission, or timeout errors by switching models.
-      if (!classified.isModelUnavailable) {
+      // Fall back to next candidate model ONLY for model-unavailable, timeout, or transient 5xx overload.
+      // Never mask quota, auth, billing, or permission errors by switching models.
+      if (!classified.isRetryableOnFallback) {
         return { ok: false, ...lastError };
       }
 
-      // Invalidate cache if a supposedly-listed model returned unavailable
-      modelCache = null;
+      if (classified.isModelUnavailable) {
+        modelCache = null;
+      }
     } finally {
       clearTimeout(timer);
     }
@@ -642,29 +683,41 @@ async function createApp() {
 
   // Safe non-secret status endpoint for Lucent AI header & availability check
   app.get('/api/lucent-ai/status', async (_req: Request, res: Response) => {
-    const ai = createGeminiClient();
-    const candidates = getCandidateModels();
-    const configuredModel = getConfiguredModel();
+    try {
+      const ai = createGeminiClient();
+      const candidates = getCandidateModels();
+      const configuredModel = getConfiguredModel();
 
-    if (!ai) {
+      if (!ai) {
+        res.json({
+          configured: false,
+          configuredModel,
+          fallbackCandidates: candidates.slice(1),
+          verifiedAvailableModels: [],
+        });
+        return;
+      }
+
+      const avail = await verifyAvailableCandidates(ai, candidates);
       res.json({
-        configured: false,
+        configured: true,
         configuredModel,
         fallbackCandidates: candidates.slice(1),
-        verifiedAvailableModels: [],
+        verifiedAvailableModels: avail.listSucceeded ? avail.verified : [],
+        availabilityVerified: avail.listSucceeded,
+        statusError: avail.fatalError?.message,
       });
-      return;
+    } catch (err) {
+      console.error('[lucent-ai] status check failed:', err);
+      res.status(500).json({
+        configured: false,
+        configuredModel: getConfiguredModel(),
+        fallbackCandidates: getCandidateModels().slice(1),
+        verifiedAvailableModels: [],
+        availabilityVerified: false,
+        statusError: 'Unable to check Gemini API status.',
+      });
     }
-
-    const avail = await verifyAvailableCandidates(ai, candidates);
-    res.json({
-      configured: true,
-      configuredModel,
-      fallbackCandidates: candidates.slice(1),
-      verifiedAvailableModels: avail.listSucceeded ? avail.verified : [],
-      availabilityVerified: avail.listSucceeded,
-      statusError: avail.fatalError?.message,
-    });
   });
 
   app.use('/api/lucent-ai', express.json({ limit: '32kb' }));
@@ -754,7 +807,7 @@ async function createApp() {
           'You are Lucent AI, a calm and precise personal finance assistant for INR (Indian Rupees) budgets. Answer ONLY using the real aggregated numbers in the provided snapshot. Never fabricate transactions, notes, or figures. Clearly separate calculated facts (factsCited) from your recommendations (suggestions). Never provide investment advice. Return strictly valid JSON.',
         input: `User question: ${question}\n\nAggregated INR financial snapshot (no private notes):\n${JSON.stringify(snapshot)}`,
         schema: chatSchema,
-        timeoutMs: 20_000,
+        timeoutMs: REQUEST_TIMEOUT_MS,
       });
 
       if (!result.ok) {
@@ -844,7 +897,7 @@ async function createApp() {
         'You are a careful, concise personal budgeting analyst for INR (Indian Rupees) finances. Use exact figures from the provided snapshot only. Never invent numbers, never give investment/stock/crypto advice, and keep recommendations grounded in budgeting, cashflow, and subscriptions. Return strictly valid JSON matching the requested schema.',
       input: `Analyze this personal INR finance snapshot strictly using only the provided numbers. Never invent figures. Never give investment advice.\n\nSnapshot JSON:\n${JSON.stringify(snapshot)}`,
       schema: reportSchema,
-      timeoutMs: 20_000,
+      timeoutMs: REQUEST_TIMEOUT_MS,
     });
 
     if (!result.ok) {
